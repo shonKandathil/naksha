@@ -2,115 +2,133 @@ import json
 import heapq
 from itertools import permutations
 
-#loading JSON file
-with open("graph.json", "r") as file:
+# 1. Load BMTC JSON file
+with open("graph_bmtc.json", "r", encoding="utf-8") as file:
     data = json.load(file)
 
-
-# making the edges bidirectional
+# 2. Make edges bidirectional (now including BMTC bus numbers)
 graph = {node: {} for node in data["Nodes"]}
 for edge in data["edges"]:
-    u,v = edge["from"],edge["to"]
-    metrics = {"distance": edge["distance"],"cost": edge["cost"]}
+    u, v = edge["from"], edge["to"]
+    metrics = {
+        "distance": edge["distance"],
+        "cost": edge["cost"],
+        "buses": edge.get("buses", []),
+    }
     graph[u][v] = metrics
     graph[v][u] = metrics
 
-   
 
-#Using DFS to ensure a fully connected graph
+def bmtc_fare(total_km):
+    """Calculate BMTC ordinary bus fare from total trip distance."""
+    if total_km <= 2:  return 10
+    if total_km <= 4:  return 18
+    if total_km <= 6:  return 25
+    if total_km <= 8:  return 30
+    if total_km <= 10: return 35
+    if total_km <= 18: return 38
+    if total_km <= 30: return 40
+    if total_km <= 38: return 42
+    return 44
+
+
+# 3. Iterative DFS to check network connectivity (no RecursionError)
 def verify_entire_network(graph):
-    all_nodes = set(graph.keys())
+    visited = set()
+    components = []
 
-    # testing for every node
     for start_node in graph:
-        visited = set()
+        if start_node not in visited:
+            comp = set()
+            stack = [start_node]
+            visited.add(start_node)
 
-        def dfs_walk(current):
-            visited.add(current)
-            for neighbor in graph[current]:
-                if neighbor not in visited:
-                    dfs_walk(neighbor)
+            while stack:
+                current = stack.pop()
+                comp.add(current)
+                for neighbor in graph[current]:
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        stack.append(neighbor)
 
-        dfs_walk(start_node)
+            components.append(comp)
 
-        missing = all_nodes - visited
-        if missing:
-            print(f"[BACKEND ERROR] '{start_node}' cannot reach: {missing}")
-            return False
-
-    print(f"[BACKEND OK] All {len(graph)} stops can reach every other stop.")
+    largest = max(components, key=len)
+    print(f"[BACKEND OK] Loaded {len(graph)} stops ({len(largest)} connected in main network).")
+    if len(components) > 1:
+        print(f"[INFO] {len(graph) - len(largest)} isolated stops are in smaller disconnected loops.")
     return True
 
 
-#runs automatically before any user prompt 
-if not verify_entire_network(graph):
-    exit("Fix disconnected nodes in graph.json before running the route finder.")
+verify_entire_network(graph)
 
 
+# 4. Search-based stop picker (replaces printing all 4,000+ stops)
+def pick_stop(prompt):
+    while True:
+        query = input(prompt).strip()
+        if query in graph:
+            return query
 
-#DFS to find alternative routes (upto two midstops)
-
-def find_alternative_routes(graph, start, destination, mid_stops=None, max_hops=3):
-
-    if start not in graph or destination not in graph:
-        return []
-    
-    if mid_stops is None:
-        mid_stops = []
-
-    routes = []
-
-    def dfs(current, visited, path, total_dist, total_cost):
-        # 1. Reached the destination
-        if current == destination:
-            # Verify that EVERY requested mid-stop appears in this path
-            if all(stop in path for stop in mid_stops):
-                routes.append({
-                    "path": list(path),
-                    "distance": round(total_dist, 2),
-                    "cost": total_cost
-                })
-            return
-
-        # 2. Stop diving deeper after max_hops (3 roads = up to 2 mid-stops)
-        if len(path) - 1 >= max_hops:
-            return
-
-        # 3. Explore unvisited neighbors
-        for neighbor, edge_data in graph[current].items():
-            if neighbor not in visited:
-                visited.add(neighbor)
-                path.append(neighbor)
-
-                dfs(
-                    neighbor,
-                    visited,
-                    path,
-                    total_dist + edge_data["distance"],
-                    total_cost + edge_data["cost"]
-                )
-
-                # Backtrack
-                path.pop()
-                visited.remove(neighbor)
-
-    dfs(start, {start}, [start], 0.0, 0)
-    routes.sort(key=lambda r: r["distance"])
-    return routes
+        matches = [s for s in graph if query.lower() in s.lower()]
+        if not matches:
+            print("  No matching stop found. Try another keyword.")
+        elif len(matches) == 1:
+            print(f"  Selected: {matches[0]}")
+            return matches[0]
+        else:
+            print(f"  Found {len(matches)} matches (showing top 10):")
+            for i, m in enumerate(matches[:10], start=1):
+                print(f"    {i}. {m}")
+            choice = input("  Enter number to pick (or press Enter to search again): ").strip()
+            if choice.isdigit() and 1 <= int(choice) <= min(10, len(matches)):
+                return matches[int(choice) - 1]
 
 
+# 5. Find direct BMTC buses or minimal transfer legs for a path
+def get_trip_buses(graph, path):
+    if len(path) < 2:
+        return "None"
+
+    # Check if any single bus covers the entire path
+    direct = set(graph[path[0]][path[1]]["buses"])
+    for i in range(1, len(path) - 1):
+        direct &= set(graph[path[i]][path[i + 1]]["buses"])
+
+    if direct:
+        buses = sorted(direct)
+        shown = ", ".join(buses[:6])
+        return f"Direct: {shown}" + (f" (+{len(buses) - 6} more)" if len(buses) > 6 else "")
+
+    # Otherwise, group into longest continuous bus legs (transfers)
+    legs = []
+    i = 0
+    while i < len(path) - 1:
+        common = set(graph[path[i]][path[i + 1]]["buses"])
+        j = i + 1
+        while j < len(path) - 1:
+            next_common = common & set(graph[path[j]][path[j + 1]]["buses"])
+            if not next_common:
+                break
+            common = next_common
+            j += 1
+        sample = ", ".join(sorted(common)[:3]) if common else "Walk/Unknown"
+        legs.append(f"[{path[i]} -> {path[j]}: {sample}]")
+        i = j
+
+    return "Transfer: " + " then ".join(legs)
 
 
-
-
-#Core djikstra's algorithm to find shortest path 
-def dijkstra(graph, start, destination, weight_type="distance"):
+# 6. Core Dijkstra's algorithm (with optional blocked_edges for alternatives)
+def dijkstra(graph, start, destination, blocked_edges=None):
     if start not in graph or destination not in graph:
         return float("inf"), []
+    if blocked_edges is None:
+        blocked_edges = set()
 
-    pq = [(0, start, [start])]
+    pq = [(0.0, start, [start])]
     best_weights = {node: float("inf") for node in graph}
-    best_weights[start] = 0
+    best_weights[start] = 0.0
 
     while pq:
         current_weight, current_node, path = heapq.heappop(pq)
@@ -122,7 +140,9 @@ def dijkstra(graph, start, destination, weight_type="distance"):
             continue
 
         for neighbor, edge_data in graph[current_node].items():
-            new_weight = current_weight + edge_data[weight_type]
+            if (current_node, neighbor) in blocked_edges or (neighbor, current_node) in blocked_edges:
+                continue
+            new_weight = current_weight + edge_data["distance"]
             if new_weight < best_weights[neighbor]:
                 best_weights[neighbor] = new_weight
                 heapq.heappush(pq, (new_weight, neighbor, path + [neighbor]))
@@ -130,90 +150,97 @@ def dijkstra(graph, start, destination, weight_type="distance"):
     return float("inf"), []
 
 
-#Djisktra's algotithm for finding best route with mid stops
-def find_optimal_route(graph, start, destination, mid_stops=None, weight_type="distance"):
+# 7. Optimal route with up to 2 mid-stops
+def find_optimal_route(graph, start, destination, mid_stops=None, blocked_edges=None):
     if mid_stops is None:
         mid_stops = []
 
-    best_total_weight = float("inf")
+    best_total_dist = float("inf")
     best_full_path = []
- 
+
     for order in permutations(mid_stops):
         waypoints = [start] + list(order) + [destination]
-        total_weight = 0
+        total_dist = 0.0
         full_path = [start]
         possible = True
 
-         
         for i in range(len(waypoints) - 1):
-            leg_weight, leg_path = dijkstra(graph, waypoints[i], waypoints[i + 1], weight_type)
+            leg_dist, leg_path = dijkstra(graph, waypoints[i], waypoints[i + 1], blocked_edges)
             if not leg_path:
                 possible = False
                 break
-            total_weight += leg_weight
-            # Append leg_path[1:] so the mid-stop isn't duplicated twice
+            total_dist += leg_dist
             full_path.extend(leg_path[1:])
 
-        if possible and total_weight < best_total_weight:
-            best_total_weight = round(total_weight, 2)
+        if possible and total_dist < best_total_dist:
+            best_total_dist = round(total_dist, 2)
             best_full_path = full_path
 
-    return best_total_weight, best_full_path
+    return best_total_dist, best_full_path
 
 
+# 8. Fast alternative routes (blocks 1 edge of the optimal path at a time)
+def find_alternative_routes(graph, start, destination, optimal_path, mid_stops=None, limit=5):
+    alternatives = []
+    seen_paths = {tuple(optimal_path)}
+
+    for i in range(len(optimal_path) - 1):
+        blocked = {(optimal_path[i], optimal_path[i + 1])}
+        alt_dist, alt_path = find_optimal_route(graph, start, destination, mid_stops, blocked_edges=blocked)
+        if alt_path and tuple(alt_path) not in seen_paths:
+            seen_paths.add(tuple(alt_path))
+            alternatives.append({
+                "path": alt_path,
+                "distance": alt_dist,
+                "cost": bmtc_fare(alt_dist),
+                "buses": get_trip_buses(graph, alt_path),
+            })
+
+    alternatives.sort(key=lambda r: r["distance"])
+    return alternatives[:limit]
 
 
+# --- User Input Section ---
+start = pick_stop("\nSearch START stop: ")
+destination = pick_stop("Search DESTINATION stop: ")
 
-
-# User Input Section
-print("\nAvailable Bus Stops:")
-for stop in graph:
-    print(" -", stop)
-
-start = input("\nEnter START stop: ").strip()
-destination = input("Enter DESTINATION stop: ").strip()
-
-if start not in graph or destination not in graph:
-    print("Invalid start or destination stop.")
-elif start == destination:
+if start == destination:
     print("You are already at your destination!")
 else:
-    # Ask upto 2 mid-stops
-    mid_input = input("Enter up to 2 MID-STOPS separated by comma (or 'no' to skip): ").strip()
+    # Ask up to 2 mid-stops
+    mid_stops = []
+    add_mid = input("Add mid-stops? (y/n): ").strip().lower()
+    while add_mid == "y" and len(mid_stops) < 2:
+        ms = pick_stop(f"Search MID-STOP {len(mid_stops) + 1}: ")
+        if ms not in (start, destination) and ms not in mid_stops:
+            mid_stops.append(ms)
+        if len(mid_stops) < 2:
+            add_mid = input("Add another mid-stop? (y/n): ").strip().lower()
 
-    if mid_input.lower() == "no" or mid_input == "":
-        mid_stops = []
-    else:
-        mid_stops = [s.strip() for s in mid_input.split(",") if s.strip()]
-        if len(mid_stops) > 2:
-            print("Maximum 2 mid-stops allowed. Using the first 2 only.")
-            mid_stops = mid_stops[:2]
-        if any(s not in graph or s in (start, destination) for s in mid_stops):
-            print("Invalid mid-stop entered. Proceeding without mid-stops.")
-            mid_stops = []
-
-    # Ask user preference: shortest distance or cheapest fare
+    # Ask user preference
     choice = input("Optimize for (1) Shortest Distance or (2) Cheapest Cost? Enter 1 or 2: ").strip()
 
-    if choice == "2":
-        best_cost, optimal_path = find_optimal_route(graph, start, destination, mid_stops, weight_type="cost")
-        print(f"\nCheapest Route (₹{best_cost}): {' -> '.join(optimal_path)}")
+    best_dist, optimal_path = find_optimal_route(graph, start, destination, mid_stops)
+
+    if not optimal_path:
+        print("\nNo bus route connects these two stops.")
     else:
-        best_dist, optimal_path = find_optimal_route(graph, start, destination, mid_stops, weight_type="distance")
-        print(f"\nShortest Route ({best_dist} km): {' -> '.join(optimal_path)}")
+        best_cost = bmtc_fare(best_dist)
+        bus_info = get_trip_buses(graph, optimal_path)
 
-    # Run DFS for alternative multi-stop routes
-    alternatives = find_alternative_routes(graph, start, destination, mid_stops=mid_stops, max_hops=3)
+        if choice == "2":
+            print(f"\nCheapest Route (₹{best_cost} | {best_dist} km): {' -> '.join(optimal_path)}")
+        else:
+            print(f"\nShortest Route ({best_dist} km | ₹{best_cost}): {' -> '.join(optimal_path)}")
+        print(f"BMTC Buses: {bus_info}")
 
-    # Sorting based on Cost or distance
-    sort_key = "cost" if choice == "2" else "distance"
-    alternatives.sort(key=lambda r: r[sort_key])
-    top_alternatives = alternatives[:5]
+        # Find and display top 5 alternative routes
+        top_alternatives = find_alternative_routes(graph, start, destination, optimal_path, mid_stops, limit=5)
 
-    print(f"\nTop {len(top_alternatives)} Alternative Routes (out of {len(alternatives)} found within 3 hops):")
-     
-    if not top_alternatives:
-        print("  No alternative routes found within 3 hops.")
-    else:
-        for i, r in enumerate(top_alternatives, start=1):
-            print(f"  {i}. {' -> '.join(r['path'])}  |  {r['distance']} km  |  ₹{r['cost']}")
+        print(f"\nTop {len(top_alternatives)} Alternative Route(s):")
+        if not top_alternatives:
+            print("  No alternative routes found.")
+        else:
+            for i, r in enumerate(top_alternatives, start=1):
+                print(f"  {i}. {' -> '.join(r['path'])}  |  {r['distance']} km  |  ₹{r['cost']}")
+                print(f"  \nBuses: {r['buses']}")
